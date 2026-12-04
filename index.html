@@ -1348,84 +1348,93 @@ const STORE_CATEGORIES = 'categories';
 // ---------- Shared category images (images/<category>/ in the repo) ----------
 // Anyone can add images visible to every visitor — no code changes needed —
 // by uploading files into the matching images/<category>/ folder on GitHub.
-// The page asks GitHub's API what's currently in that folder each time a
-// category is opened (cached briefly in localStorage to stay well under
-// GitHub's public rate limit), and renders whatever it finds.
+// The whole repo's file listing is fetched in ONE API call (not one call per
+// category — that was burning through GitHub's public rate limit whenever
+// someone switched between several tabs), cached in localStorage, and
+// grouped by category client-side.
 const REPO_OWNER = 'razhasan';
 const REPO_NAME = 'WhatsAppReply';
 const REPO_BRANCH = 'main';
 const REPO_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'gif'];
-const REPO_IMAGES_CACHE_KEY = 'salaamRepoImagesCache_v3';
-const REPO_IMAGES_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const REPO_TREE_CACHE_KEY = 'salaamRepoTreeCache_v1';
+const REPO_TREE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
-let repoImages = {};        // category key -> array of image records, once loaded
-let repoImagesLoading = {}; // category key -> true while a fetch is in flight
+let repoImagesByCategory = null; // category key -> array of image records, once loaded for the whole repo
+let repoTreeLoading = false;
 
-function loadRepoImagesCache() {
+function loadRepoTreeCache() {
   try {
-    return JSON.parse(localStorage.getItem(REPO_IMAGES_CACHE_KEY) || '{}');
+    return JSON.parse(localStorage.getItem(REPO_TREE_CACHE_KEY) || 'null');
   } catch (err) {
-    return {};
+    return null;
   }
 }
 
-function saveRepoImagesCacheEntry(category, items) {
+function saveRepoTreeCache(byCategory) {
   try {
-    const cache = loadRepoImagesCache();
-    cache[category] = { ts: Date.now(), items };
-    localStorage.setItem(REPO_IMAGES_CACHE_KEY, JSON.stringify(cache));
+    localStorage.setItem(REPO_TREE_CACHE_KEY, JSON.stringify({ ts: Date.now(), byCategory }));
   } catch (err) {
     // Storage full or unavailable (e.g. private browsing) — just skip caching.
   }
 }
 
-// Kicks off (or reuses a cached) fetch of a category's shared images; re-renders
-// once they're in, if the user is still looking at that category.
-function ensureRepoImagesLoaded(category) {
-  if (repoImages[category] || repoImagesLoading[category]) return;
+// Kicks off (once per page load) a single fetch of the whole repo's file
+// tree, builds every category's shared-image list from it, and re-renders
+// the current grid once ready.
+function ensureRepoImagesLoaded() {
+  if (repoImagesByCategory || repoTreeLoading) return;
 
-  const cache = loadRepoImagesCache();
-  const cached = cache[category];
-  if (cached && (Date.now() - cached.ts) < REPO_IMAGES_CACHE_TTL_MS) {
-    repoImages[category] = cached.items;
-    if (currentCategory === category) renderGrid();
+  const cached = loadRepoTreeCache();
+  if (cached && (Date.now() - cached.ts) < REPO_TREE_CACHE_TTL_MS) {
+    repoImagesByCategory = cached.byCategory;
+    renderGrid();
     return;
   }
 
-  repoImagesLoading[category] = true;
-  fetchRepoImages(category)
-    .then(items => {
-      repoImages[category] = items;
-      saveRepoImagesCacheEntry(category, items);
+  repoTreeLoading = true;
+  fetchRepoTree()
+    .then(byCategory => {
+      repoImagesByCategory = byCategory;
+      saveRepoTreeCache(byCategory);
     })
     .catch(() => {
-      // Offline, rate-limited, or the folder doesn't exist yet — fall back to
-      // whatever's cached (even if stale) rather than showing nothing.
-      repoImages[category] = (cached && cached.items) || [];
+      // Offline, rate-limited, or some other failure — fall back to whatever's
+      // cached (even if stale) rather than showing nothing.
+      repoImagesByCategory = (cached && cached.byCategory) || {};
     })
     .finally(() => {
-      repoImagesLoading[category] = false;
-      if (currentCategory === category) renderGrid();
+      repoTreeLoading = false;
+      renderGrid();
     });
 }
 
-async function fetchRepoImages(category) {
-  const url = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/contents/images/${encodeURIComponent(category)}?ref=${REPO_BRANCH}`;
+async function fetchRepoTree() {
+  const url = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/git/trees/${REPO_BRANCH}?recursive=1`;
   const res = await fetch(url, { headers: { Accept: 'application/vnd.github+json' } });
-  if (res.status === 404) return []; // folder not created yet for this category
   if (!res.ok) throw new Error('GitHub API error ' + res.status);
-  const entries = await res.json();
-  if (!Array.isArray(entries)) return [];
-  return entries
-    .filter(e => e.type === 'file' && REPO_IMAGE_EXTENSIONS.includes((e.name.split('.').pop() || '').toLowerCase()))
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map(e => ({
+  const data = await res.json();
+  const entries = Array.isArray(data.tree) ? data.tree : [];
+  const byCategory = {};
+  for (const e of entries) {
+    if (e.type !== 'blob') continue;
+    const match = /^images\/([^/]+)\/([^/]+)$/.exec(e.path);
+    if (!match) continue;
+    const [, category, filename] = match;
+    const ext = (filename.split('.').pop() || '').toLowerCase();
+    if (!REPO_IMAGE_EXTENSIONS.includes(ext)) continue;
+    if (!byCategory[category]) byCategory[category] = [];
+    byCategory[category].push({
       id: 'repo-' + category + '-' + e.sha,
       category,
-      name: e.name,
-      src: e.download_url,
+      name: filename,
+      src: `https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_BRANCH}/${e.path}`,
       builtin: true, // shared/global — not deletable from a single device
-    }));
+    });
+  }
+  for (const cat of Object.keys(byCategory)) {
+    byCategory[cat].sort((a, b) => a.name.localeCompare(b.name));
+  }
+  return byCategory;
 }
 
 let db = null;
@@ -1529,7 +1538,7 @@ function imagesForCategory(catKey) {
   const builtins = (typeof BUILTIN_IMAGES !== 'undefined' ? BUILTIN_IMAGES : [])
     .filter(img => img.category === catKey)
     .map(img => ({ ...img, builtin: true }));
-  const shared = repoImages[catKey] || [];
+  const shared = (repoImagesByCategory && repoImagesByCategory[catKey]) || [];
   const custom = userImages
     .filter(img => img.category === catKey)
     .map(img => ({ ...img, builtin: false }));
@@ -1581,7 +1590,7 @@ function renderGrid() {
     deselectCard(); renderAdvicePanel(); return;
   }
 
-  ensureRepoImagesLoaded(currentCategory);
+  ensureRepoImagesLoaded();
 
   currentImages = imagesForCategory(currentCategory);
 
