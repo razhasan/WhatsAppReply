@@ -1357,7 +1357,7 @@ const REPO_NAME = 'WhatsAppReply';
 const REPO_BRANCH = 'main';
 const REPO_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'gif'];
 const REPO_TREE_CACHE_KEY = 'salaamRepoTreeCache_v1';
-const REPO_TREE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const REPO_TREE_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes — safe since this is now just ONE call per refresh, not one per category
 
 let repoImagesByCategory = null; // category key -> array of image records, once loaded for the whole repo
 let repoTreeLoading = false;
